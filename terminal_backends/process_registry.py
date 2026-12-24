@@ -21,7 +21,7 @@ from pathlib import Path
 _IS_WINDOWS = platform.system() == "Windows"
 from terminal_backends.hosted_scope import hosted_scope, producer_fields
 from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
-from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_cli._subprocess_compat import agent_job_prefix, windows_hide_flags
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -40,7 +40,9 @@ from terminal_backends.process_registry_output_log import ProcessOutputLogMixin,
 from terminal_backends.process_registry_ownership import ProcessOwnershipMixin
 from terminal_backends.process_registry_termination import ProcessTerminationMixin
 from terminal_backends.process_registry_results import (
-    completion_handoff, continued_result, load_completed_results, output_tail, save_completed_result)
+    ProcessCompletionRoute, completion_handoff, continued_result, load_completed_results, output_tail,
+    process_identity, publish_completion, save_completed_result,
+)
 from terminal_backends.process_registry_env_log import (
     fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
 from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
@@ -125,7 +127,7 @@ def _completion_output(session: "ProcessSession") -> dict:
 
 
 @dataclass
-class ProcessSession:
+class ProcessSession(ProcessCompletionRoute):
     """A tracked background process with output buffering."""
     id: str                                     # "proc_xxxxxxxxxxxx"
     command: str
@@ -249,7 +251,7 @@ _CHECKPOINT_FIELDS = (
     "command", "pid", "pid_scope", "host_start_time", "systemd_unit", "wsl_chain", "cwd",
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
-    "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
+    "parent_session_id", "completion_owned", "notify_on_complete", "completion_output_chars", "watch_patterns",
     "heartbeat_seconds", "persist_on_release", "output_log")
 _CHECKPOINT_DEFAULTS = {
     f.name: ([] if f.name == "watch_patterns" else f.default)
@@ -685,8 +687,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         from gateway.session_context import get_session_env
         from terminal_backends.hosted_scope import current_sandbox_key
 
-        return ProcessSession(
-            id=f"proc_{uuid.uuid4().hex[:12]}", command=command, task_id=task_id,
+        return ProcessSession(**process_identity(), command=command, task_id=task_id,
             owner_task_id=owner_task_id, session_key=session_key, cwd=cwd, sandbox_key=current_sandbox_key(),
             parent_session_id=get_session_env("HERMES_SESSION_ID", ""),
             wsl_chain=_is_wsl_launcher_command(command),
@@ -710,7 +711,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         sourced, user tools on PATH), wrapped in a transient systemd scope when we are
         the supervised gateway (own cgroup: an OOM kills only the worker, not the
         gateway and its messaging control plane)."""
-        argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
+        argv = [*agent_job_prefix(safe_command), _find_shell(), "-lic", f"set +m; {safe_command}"]
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
         if in_supervised_gateway and _systemd_run_user_scope_available():
@@ -871,11 +872,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         """Spawn a background process inside a non-local backend's sandbox: wrapped to capture its in-sandbox PID
         and log to a file later execute() calls poll (no live pipe/stdin). ``persist_on_release`` keeps it out of
         agent-lifecycle kill sweeps (#41225). ``allow_cwd_fallback`` is ``execute``'s; a fallback sets ``session.cwd``."""
+        if refusal := getattr(env, "background_refusal", ""):  # HostSandbox.supports_background is False
+            raise RuntimeError(refusal)
         session = self._new_session(command, task_id, owner_task_id, session_key, cwd, env_ref=env, pid_scope="sandbox",
                                     persist_on_release=persist_on_release)
-        temp_dir = self._env_temp_dir(env)
+        temp_dir, q = self._env_temp_dir(env), shlex.quote
         log_path, pid_path, exit_path = (f"{temp_dir}/hermes_bg_{session.id}.{ext}" for ext in ("log", "pid", "exit"))
-        q = shlex.quote
         bg_command = (
             f"mkdir -p {q(temp_dir)} && {{ set -m; ( nohup bash -lc {q(command)} > {q(log_path)} 2>&1; "  # own group
             f"rc=$?; printf '%s\\n' \"$rc\" > {q(exit_path)} ) </dev/null >/dev/null 2>&1 & "  # never holds exec's pipes
@@ -887,8 +889,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # No PID from the wrapper (no bash in the image, sandbox gone, broken redirect): the
         # command never started, so raise like a failed Popen instead of returning a session.
         if session.pid is None:
-            raise RuntimeError(f"launch wrapper exited {result.get('returncode')} without a PID: "
-                               f"{output or '(no output)'}")
+            raise RuntimeError(f"launch wrapper exited {result.get('returncode')} without a PID: {output or '(no output)'}")
         self._track_started(
             session, self._env_poller_loop, f"proc-poller-{session.id}", (env, log_path, pid_path, exit_path))
         return session
@@ -1187,8 +1188,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # consumer-observed completion timestamp).
             "started_at": session.started_at,
         }
-        _redact_process_result(notification)
-        self.completion_queue.put(notification)
+        publish_completion(session, self.completion_queue, notification, redact=_redact_process_result)
 
     @staticmethod
     def _exit_fields(session: ProcessSession) -> dict:
@@ -1517,7 +1517,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             "uptime_seconds": int(time.time() - session.started_at), "output_preview": output_preview}
         if exited:
             result.update(self._exit_fields(session))
-            if session._retained_result and session.notify_on_complete:
+            if session._retained_result and session.notify_on_complete and not session.completion_owned:
                 result["completion_handoff"] = completion_handoff(session)
             # Read-only unless acknowledged: _poll_observed is CLI inline dedup only; a plain status check must
             # not suppress the watcher's autonomous turn (#10156), an acknowledged handled result must (#94455).

@@ -15,7 +15,9 @@ from functools import partial
 from typing import Any, Dict, List, Optional
 
 from hermes_cli.observability.shared_metrics_loop import begin_delegation_run, finish_delegation_unit
-from agent.subagents.background import ADMISSION_FAILED, REPORTS_FULL, RETIRING, _new_delegation_id, record_unit_child
+from agent.subagents.background import (
+    ADMISSION_FAILED, REPORTS_FULL, RETIRING, _new_delegation_id, record_unit_child, unit_child_started,
+)
 from agent.subagents.child_run import _attach_child, _close_child, _detach_child, _fabricated_entry, _signal_child_stop
 from agent.subagents.config import _get_max_async_children
 from agent.subagents.live_log import show_transcript_paths
@@ -60,6 +62,8 @@ class _Batch:
     # The delegation.auto_resume scheduler's continue: refused instead of run inline when it cannot detach (its
     # caller is not a turn, so a joined result would never reach the parent).
     detached_only: bool = False
+    # Optional dispatch-receipt admission handle; notified once a unit is positively submitted.
+    admission: Any = None
 
     def owner_kwargs(self) -> dict[str, Any]:
         """Steer/stop authority of the originating session, passed to every child run."""
@@ -70,6 +74,7 @@ class _Batch:
 
     def run_child(self, i: int, task: dict[str, Any], child: Any) -> dict[str, Any]:
         from agent.subagents.spawn import _run_single_child
+        unit_child_started(self.unit_id, i)
         return _run_single_child(task_index=i, goal=task["goal"], child=child, parent_agent=self.parent_agent, **self.owner_kwargs())
 
 
@@ -582,10 +587,23 @@ def _submit_units(batch: _Batch, units: list[_Batch], start: int,
     failure or, in a later registration round, a full pool, a retiring backend or a closed session), which the caller
     runs inline once this registration closed, before the units after it are offered."""
     dispatched: list[tuple[_Batch, str]] = []
+    if len(units) > 1 and batch.admission is not None:
+        try:
+            batch.admission.note_split_batch()
+        except Exception as exc:
+            _refuse_unlaunched(batch, units[start:], str(exc), completed=(start == 0))
+            raise
     for k in range(start, len(units)):
         unit = units[k]
         dispatch = hand_off(unit)
         if dispatch.get("status") == "dispatched":
+            if batch.admission is not None:
+                try:
+                    batch.admission.note_submitted(partial=(k + 1 < len(units)))
+                except Exception as exc:
+                    if k + 1 < len(units):
+                        _refuse_unlaunched(batch, units[k + 1:], str(exc), completed=False)
+                    raise
             dispatched.append((unit, dispatch["delegation_id"]))
             continue
         # This unit and every one after it stay with the parent: reattaching replays a stop that arrived

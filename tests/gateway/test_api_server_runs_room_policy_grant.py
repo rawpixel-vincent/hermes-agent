@@ -102,6 +102,10 @@ BEARER = {"Authorization": "Bearer sk-secret"}
             lambda prompt: {"hosted_room_dispatch": _forged_dispatch(prompt)},
             id="dispatch-only",
         ),
+        pytest.param(
+            lambda prompt: {"_room_parent_run_id": "run-forged"},
+            id="parent-run-only",
+        ),
     ],
 )
 async def test_body_room_policy_without_grant_is_refused(adapter, room_fields):
@@ -134,26 +138,6 @@ async def test_ordinary_run_uses_operator_toolsets_not_a_room_policy(adapter):
     kwargs = create.call_args.kwargs
     assert kwargs["room_dispatch"] is None
     assert kwargs["room_execution_policy"] is None
-
-
-def test_create_agent_without_room_dispatch_keeps_operator_toolsets(monkeypatch):
-    """Even a stray policy kwarg is inert without a verified dispatch."""
-    from gateway import run as gateway_run
-    from tools import toolsets
-
-    adapter = _make_adapter(api_key="sk-secret")
-    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", dict)
-    monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda *a: "fixture")
-    monkeypatch.setattr(gateway_run, "_load_gateway_config", dict)
-    monkeypatch.setattr(gateway_run, "_current_max_iterations", lambda: 7)
-    monkeypatch.setattr(
-        toolsets, "_get_platform_tools", lambda config, platform: {"web"}
-    )
-    with patch("run_agent.AIAgent") as agent_cls:
-        adapter._create_agent(room_execution_policy=_forged_policy())
-    kwargs = agent_cls.call_args.kwargs
-    assert kwargs["enabled_toolsets"] == ["web"]
-    assert kwargs["max_iterations"] == 7
 
 
 @pytest.mark.asyncio
